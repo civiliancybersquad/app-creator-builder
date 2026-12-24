@@ -1,0 +1,78 @@
+name: Build APK
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: build-apk
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Fetch job from queue
+        id: job
+        env:
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+        run: |
+          curl -sf -H "x-internal-secret: $INTERNAL_API_SECRET" \
+            https://app-creator-bot.pages.dev/api/queue -o job.json || exit 0
+          python3 - <<'PY'
+          import json, os
+          job = (json.load(open("job.json")) or {}).get("job")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write("has_job=%s\n" % ("true" if job else "false"))
+          if job:
+              fields = {"JOB_ID":"id","APP_NAME":"app_name","MODE":"mode","APP_URL":"url",
+                        "TELEGRAM_FILE_ID":"telegram_file_id","ICON_FILE_ID":"icon_file_id",
+                        "CHAT_ID":"chat_id","PACKAGE_SUFFIX":"package_suffix"}
+              with open(os.environ["GITHUB_ENV"], "a") as f:
+                  for env_key, job_key in fields.items():
+                      val = str(job.get(job_key) or "").replace("\r", " ").replace("\n", " ")
+                      f.write("%s=%s\n" % (env_key, val))
+          PY
+      - name: Download builder
+        if: steps.job.outputs.has_job == 'true'
+        run: |
+          curl -sfL https://app-creator-bot.pages.dev/builder.zip -o builder.zip
+          unzip -q builder.zip
+      - name: Set up JDK 17
+        if: steps.job.outputs.has_job == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Ensure Android platform 34 + Pillow
+        if: steps.job.outputs.has_job == 'true'
+        run: |
+          if [ ! -d "$ANDROID_HOME/platforms/android-34" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+          fi
+          pip install --quiet pillow
+      - name: Build APK and send to user
+        id: build
+        if: steps.job.outputs.has_job == 'true'
+        continue-on-error: true
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: python3 scripts/build_apk.py
+      - name: Notify user on failure
+        if: always() && steps.job.outputs.has_job == 'true' && steps.build.outcome != 'success'
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${CHAT_ID}" \
+            --data-urlencode "text=❌ দুঃখিত, App বানাতে সমস্যা হয়েছে। ফাইল/URL ঠিক আছে কিনা দেখে আবার চেষ্টা করো।" \
+            >/dev/null || true
+      - name: Mark job done
+        if: always() && steps.job.outputs.has_job == 'true'
+        env:
+          INTERNAL_API_SECRET: ${{ secrets.INTERNAL_API_SECRET }}
+        run: |
+          curl -sf -X POST -H "x-internal-secret: $INTERNAL_API_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "{\"id\":\"$JOB_ID\"}" \
+            https://app-creator-bot.pages.dev/api/queue/done || true
